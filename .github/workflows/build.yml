@@ -1,0 +1,315 @@
+name: Build ScreenTalk APK
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.9' }
+
+      - name: Create project
+        run: |
+          mkdir -p app/src/main/java/com/screentalk
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.7.3' }
+          android {
+              namespace 'com.screentalk'
+              compileSdk 35
+              defaultConfig { applicationId 'com.screentalk'; minSdk 30; targetSdk 34; versionCode 1; versionName '1.0' }
+              compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+            <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+            <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
+            <queries>
+              <intent><action android:name="android.speech.RecognitionService"/></intent>
+              <intent><action android:name="android.intent.action.TTS_SERVICE"/></intent>
+            </queries>
+            <application android:label="ScreenTalk">
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <service android:name=".ShareService" android:foregroundServiceType="mediaProjection|microphone"/>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/screentalk/MainActivity.java <<'EOF'
+          package com.screentalk;
+
+          import android.app.Activity;
+          import android.content.*;
+          import android.media.projection.MediaProjectionManager;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.widget.*;
+
+          public class MainActivity extends Activity {
+              EditText key, model;
+
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  SharedPreferences p = getSharedPreferences("s", 0);
+                  LinearLayout box = new LinearLayout(this);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  box.setPadding(48, 160, 48, 48);
+                  key = field(box, "API Key (gsk_... หรือ xai-...)", p.getString("key", ""));
+                  key.setInputType(129);
+                  model = field(box, "ชื่อโมเดล (เว้นว่าง = อัตโนมัติ)", p.getString("model", ""));
+                  button(box, "เริ่มแชร์หน้าจอ", () -> begin());
+                  button(box, "หยุด", () -> stopService(new Intent(this, ShareService.class)));
+                  setContentView(box);
+                  requestPermissions(new String[]{"android.permission.RECORD_AUDIO", "android.permission.POST_NOTIFICATIONS"}, 1);
+              }
+
+              EditText field(LinearLayout box, String hint, String value) {
+                  EditText e = new EditText(this);
+                  e.setHint(hint);
+                  e.setText(value);
+                  e.setSingleLine();
+                  box.addView(e);
+                  return e;
+              }
+
+              void button(LinearLayout box, String text, Runnable r) {
+                  Button x = new Button(this);
+                  x.setText(text);
+                  x.setOnClickListener(v -> r.run());
+                  box.addView(x);
+              }
+
+              void begin() {
+                  getSharedPreferences("s", 0).edit().putString("key", key.getText().toString().trim())
+                      .putString("model", model.getText().toString().trim()).apply();
+                  if (checkSelfPermission("android.permission.RECORD_AUDIO") != 0) {
+                      Toast.makeText(this, "กรุณาอนุญาตไมโครโฟนในการตั้งค่าแอป", 1).show();
+                      return;
+                  }
+                  if (!Settings.canDrawOverlays(this)) {
+                      startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName())));
+                      return;
+                  }
+                  startActivityForResult(getSystemService(MediaProjectionManager.class).createScreenCaptureIntent(), 2);
+              }
+
+              protected void onActivityResult(int req, int res, Intent data) {
+                  if (req == 2 && res == RESULT_OK) {
+                      startForegroundService(new Intent(this, ShareService.class).putExtra("res", res).putExtra("data", data));
+                      moveTaskToBack(true);
+                  }
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/screentalk/ShareService.java <<'EOF'
+          package com.screentalk;
+
+          import android.app.*;
+          import android.content.*;
+          import android.graphics.*;
+          import android.hardware.display.VirtualDisplay;
+          import android.media.*;
+          import android.media.projection.*;
+          import android.os.*;
+          import android.speech.*;
+          import android.speech.tts.TextToSpeech;
+          import android.util.Base64;
+          import android.view.*;
+          import android.widget.*;
+          import java.io.*;
+          import java.net.*;
+          import java.util.*;
+          import org.json.*;
+
+          public class ShareService extends Service {
+              MediaProjection projection;
+              VirtualDisplay display;
+              ImageReader reader;
+              Image last;
+              TextView bubble;
+              SpeechRecognizer ear;
+              TextToSpeech voice;
+              boolean busy;
+              final JSONArray history = new JSONArray();
+              final Handler ui = new Handler(Looper.getMainLooper());
+
+              public IBinder onBind(Intent i) { return null; }
+
+              public int onStartCommand(Intent i, int f, int id) {
+                  if (projection != null || i == null) return START_NOT_STICKY;
+                  getSystemService(NotificationManager.class).createNotificationChannel(new NotificationChannel("c", "ScreenTalk", 2));
+                  startForeground(1, new Notification.Builder(this, "c").setContentTitle("กำลังแชร์หน้าจอ")
+                      .setSmallIcon(android.R.drawable.ic_btn_speak_now).build(), 32 | 128);
+                  projection = getSystemService(MediaProjectionManager.class)
+                      .getMediaProjection(i.getIntExtra("res", 0), i.getParcelableExtra("data"));
+                  projection.registerCallback(new MediaProjection.Callback() {
+                      public void onStop() { stopSelf(); }
+                  }, ui);
+                  android.util.DisplayMetrics m = getResources().getDisplayMetrics();
+                  int w = m.widthPixels / 2, h = m.heightPixels / 2;
+                  reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 3);
+                  reader.setOnImageAvailableListener(r -> {
+                      Image next = r.acquireLatestImage();
+                      if (next == null) return;
+                      if (last != null) last.close();
+                      last = next;
+                  }, ui);
+                  display = projection.createVirtualDisplay("st", w, h, m.densityDpi / 2, 16, reader.getSurface(), null, ui);
+                  voice = new TextToSpeech(this, s -> { if (s == 0) voice.setLanguage(new Locale("th", "TH")); });
+                  addBubble();
+                  return START_NOT_STICKY;
+              }
+
+              void addBubble() {
+                  bubble = new TextView(this);
+                  bubble.setText("🎤");
+                  bubble.setTextSize(32);
+                  bubble.setPadding(24, 16, 24, 16);
+                  bubble.setBackgroundColor(0xCC222222);
+                  bubble.setTextColor(Color.WHITE);
+                  bubble.setOnClickListener(v -> listen());
+                  bubble.setOnLongClickListener(v -> { stopSelf(); return true; });
+                  WindowManager.LayoutParams lp = new WindowManager.LayoutParams(-2, -2,
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT);
+                  lp.gravity = Gravity.END | Gravity.CENTER_VERTICAL;
+                  getSystemService(WindowManager.class).addView(bubble, lp);
+              }
+
+              void listen() {
+                  if (busy) return;
+                  voice.stop();
+                  if (ear != null) ear.destroy();
+                  ear = SpeechRecognizer.createSpeechRecognizer(this);
+                  ear.setRecognitionListener(new RecognitionListener() {
+                      public void onResults(Bundle b) {
+                          ArrayList<String> r = b.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+                          if (r != null && !r.isEmpty()) ask(r.get(0)); else bubble.setText("🎤");
+                      }
+                      public void onError(int e) { bubble.setText("🎤"); toast("ฟังไม่ได้ (รหัส " + e + ")"); }
+                      public void onReadyForSpeech(Bundle b) { bubble.setText("👂"); }
+                      public void onBeginningOfSpeech() {}
+                      public void onRmsChanged(float v) {}
+                      public void onBufferReceived(byte[] b) {}
+                      public void onEndOfSpeech() {}
+                      public void onPartialResults(Bundle b) {}
+                      public void onEvent(int t, Bundle b) {}
+                  });
+                  ear.startListening(new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                      .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                      .putExtra(RecognizerIntent.EXTRA_LANGUAGE, "th-TH"));
+              }
+
+              String shot() {
+                  if (last == null) return null;
+                  Image.Plane p = last.getPlanes()[0];
+                  p.getBuffer().rewind();
+                  Bitmap raw = Bitmap.createBitmap(p.getRowStride() / p.getPixelStride(), last.getHeight(), Bitmap.Config.ARGB_8888);
+                  raw.copyPixelsFromBuffer(p.getBuffer());
+                  ByteArrayOutputStream out = new ByteArrayOutputStream();
+                  Bitmap.createBitmap(raw, 0, 0, last.getWidth(), last.getHeight()).compress(Bitmap.CompressFormat.JPEG, 70, out);
+                  return Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP);
+              }
+
+              void ask(String question) {
+                  String img = shot();
+                  if (img == null) { toast("ยังจับภาพหน้าจอไม่ได้"); bubble.setText("🎤"); return; }
+                  busy = true;
+                  bubble.setText("⏳");
+                  SharedPreferences s = getSharedPreferences("s", 0);
+                  String key = s.getString("key", "");
+                  boolean groq = key.startsWith("gsk_");
+                  String chosen = s.getString("model", "");
+                  String model = !chosen.isEmpty() ? chosen : groq ? "qwen/qwen3.8-27b" : "grok-4.3";
+                  String url = groq ? "https://api.groq.com/openai/v1/chat/completions" : "https://api.x.ai/v1/chat/completions";
+                  new Thread(() -> {
+                      String answer;
+                      boolean ok = false;
+                      try {
+                          JSONArray msgs = new JSONArray().put(msg("system",
+                              "คุณเป็นผู้ช่วยที่เห็นหน้าจอของผู้ใช้ ตอบเป็นภาษาไทย สั้น เป็นธรรมชาติ สำหรับอ่านออกเสียง ห้ามใช้ markdown"));
+                          synchronized (history) {
+                              for (int n = Math.max(0, history.length() - 6); n < history.length(); n++) msgs.put(history.get(n));
+                          }
+                          JSONArray parts = new JSONArray()
+                              .put(new JSONObject().put("type", "text").put("text", question))
+                              .put(new JSONObject().put("type", "image_url")
+                                  .put("image_url", new JSONObject().put("url", "data:image/jpeg;base64," + img)));
+                          msgs.put(msg("user", parts));
+                          HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+                          c.setConnectTimeout(20000);
+                          c.setReadTimeout(60000);
+                          c.setDoOutput(true);
+                          c.setRequestProperty("Authorization", "Bearer " + key);
+                          c.setRequestProperty("Content-Type", "application/json");
+                          try (OutputStream o = c.getOutputStream()) {
+                              o.write(new JSONObject().put("model", model).put("messages", msgs).toString().getBytes("UTF-8"));
+                          }
+                          int code = c.getResponseCode();
+                          InputStream in = code < 400 ? c.getInputStream() : c.getErrorStream();
+                          String body = new Scanner(in, "UTF-8").useDelimiter("\\A").next();
+                          if (code >= 400) throw new Exception(code == 429 ? "ใช้เกินโควตาแล้ว" : code + " " + body);
+                          answer = new JSONObject(body).getJSONArray("choices").getJSONObject(0)
+                              .getJSONObject("message").getString("content").replaceAll("(?s)<think>.*?</think>", "").trim();
+                          synchronized (history) {
+                              history.put(msg("user", question)).put(msg("assistant", answer));
+                          }
+                          ok = true;
+                      } catch (Exception e) {
+                          answer = "ผิดพลาด: " + e.getMessage();
+                      }
+                      String text = answer;
+                      boolean good = ok;
+                      ui.post(() -> {
+                          busy = false;
+                          if (projection == null) return;
+                          bubble.setText("🎤");
+                          toast(text);
+                          if (good) voice.speak(text, TextToSpeech.QUEUE_FLUSH, null, "a");
+                      });
+                  }).start();
+              }
+
+              JSONObject msg(String role, Object content) throws JSONException {
+                  return new JSONObject().put("role", role).put("content", content);
+              }
+
+              void toast(String t) { Toast.makeText(this, t, Toast.LENGTH_LONG).show(); }
+
+              public void onDestroy() {
+                  if (bubble != null) getSystemService(WindowManager.class).removeView(bubble);
+                  if (ear != null) ear.destroy();
+                  if (voice != null) voice.shutdown();
+                  if (display != null) display.release();
+                  MediaProjection p = projection;
+                  projection = null;
+                  if (p != null) p.stop();
+              }
+          }
+          EOF
+
+      - run: gradle :app:assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ScreenTalk-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
